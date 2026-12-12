@@ -209,6 +209,10 @@ export class MessageResponseDto {
 
 	@Expose()
 	@OmitNull()
+	views?: number
+
+	@Expose()
+	@OmitNull()
 	replyToId?: number
 
 	@Expose()
