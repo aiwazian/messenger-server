@@ -6,10 +6,12 @@ import { ChatId } from '../../common/types/chat-id.type'
 import { ChatType } from '../../common/enums/chat-type.enum'
 import { detectChatType } from '../../common/utils/detect-chat-type.util'
 import { Prisma } from '../../generated/prisma/client'
+import { ChannelType, MessageType } from '../../generated/prisma/enums'
 import { RealtimeGateway } from '../realtime/realtime.gateway'
 import { SocketEvent } from '../../common/socket/socket-events'
 import { ChatReadStateDto } from './dto/chat-read-state.dto'
 import { MessageReadsStore } from './message-reads.store'
+import { PostViewsStore } from './post-views.store'
 
 /**
  * Счётчик непрочитанных и курсор прочтения.
@@ -37,7 +39,8 @@ export class ChatReadStateService {
 		private readonly prisma: PrismaService,
 		@Inject(forwardRef(() => RealtimeGateway))
 		private readonly realtimeGateway: RealtimeGateway,
-		private readonly messageReads: MessageReadsStore
+		private readonly messageReads: MessageReadsStore,
+		private readonly postViews: PostViewsStore
 	) {}
 
 	/** Состояния сразу по всем чатам пользователя: список чатов грузится одним запросом. */
@@ -183,12 +186,17 @@ export class ChatReadStateService {
 	 *
 	 * excludeSocketId — сокет, с которого пришёл запрос: эта сессия уже обновила UI
 	 * локально, событие ей не нужно — оно уходит только остальным сессиям пользователя.
+	 *
+	 * trackViews — засчитывать ли просмотр постов канала. Включён только когда
+	 * пользователь находится в канале: отметка из списка чатов просмотрами
+	 * не считается.
 	 */
 	async markReadUpTo(
 		userId: UserId,
 		chatId: ChatId,
 		upToMessageId?: bigint,
-		excludeSocketId?: string
+		excludeSocketId?: string,
+		trackViews = true
 	): Promise<ChatReadStateDto> {
 		const chatType = detectChatType(chatId)
 		const visibleWhere = this.visibleMessagesWhere(userId, chatId)
@@ -258,6 +266,10 @@ export class ChatReadStateService {
 			await this.notifyRead(userId, chatId, chatType, cursor)
 		}
 
+		if (chatType === ChatType.CHANNEL && trackViews && cursor > previousCursor) {
+			await this.reportChannelViews(userId, chatId, previousCursor, cursor)
+		}
+
 		return state
 	}
 
@@ -271,8 +283,14 @@ export class ChatReadStateService {
 	 *
 	 * Ошибка здесь не должна ломать отправку — сообщение уже создано и разослано,
 	 * а счётчик в худшем случае пересчитается при следующем открытии чата.
+	 *
+	 * В канале ничего не делает: собственный пост не создаёт владельцу
+	 * непрочитанность, а курсор должен остаться до поста — иначе просмотр
+	 * засчитается раньше, чем владелец увидит собственную публикацию.
 	 */
 	async markReadOnSend(userId: UserId, chatId: ChatId, messageId: bigint): Promise<void> {
+		if (detectChatType(chatId) === ChatType.CHANNEL) return
+
 		try {
 			await this.markReadUpTo(userId, chatId, messageId)
 		} catch {}
@@ -301,7 +319,7 @@ export class ChatReadStateService {
 				data: { isManuallyUnread: false, updatedAt: Date.now() }
 			})
 
-			states.push(await this.markReadUpTo(userId, chatId, undefined, excludeSocketId))
+			states.push(await this.markReadUpTo(userId, chatId, undefined, excludeSocketId, false))
 		}
 
 		return states
@@ -542,6 +560,71 @@ export class ChatReadStateService {
 		if (messages.length === 0) return
 
 		await this.messageReads.add(messages, userId, Date.now())
+	}
+
+	private async reportChannelViews(
+		userId: UserId,
+		chatId: ChatId,
+		fromExclusive: bigint,
+		toInclusive: bigint
+	): Promise<void> {
+		try {
+			const channel = await this.prisma.channel.findUnique({
+				where: { id: chatId },
+				select: { channelType: true, ownerId: true }
+			})
+
+			if (!channel) return
+
+			if (channel.channelType === ChannelType.PRIVATE && channel.ownerId !== userId) {
+				const subscriber = await this.prisma.channelSubscriber.findFirst({
+					where: { channelId: chatId, userId },
+					select: { id: true }
+				})
+
+				if (!subscriber) return
+			}
+
+			const posts = await this.prisma.message.findMany({
+				where: {
+					AND: [
+						this.visibleMessagesWhere(userId, chatId),
+						{ id: { gt: fromExclusive, lte: toInclusive } },
+						{ messageType: { not: MessageType.SYSTEM } }
+					]
+				},
+				select: { id: true }
+			})
+
+			if (posts.length === 0) return
+
+			const counted = await this.postViews.reportViews(
+				posts.map((post) => post.id),
+				userId
+			)
+
+			if (counted.length === 0) return
+
+			const [rows, deltas] = await Promise.all([
+				this.prisma.message.findMany({
+					where: { id: { in: counted } },
+					select: { id: true, chatId: true, views: true }
+				}),
+				this.postViews.getCountDeltas(counted)
+			])
+
+			for (const row of rows) {
+				const total = row.views + BigInt(deltas.get(row.id.toString()) ?? 0)
+
+				this.realtimeGateway.sendToChat(ChatId(row.chatId), SocketEvent.MESSAGE_VIEWS, {
+					chatId: row.chatId.toString(),
+					messageId: row.id.toString(),
+					views: total.toString()
+				})
+			}
+		} catch {
+			/* A failed view report must not fail the read request: counters catch up later. */
+		}
 	}
 
 	/** Событие chat:read автору (личный чат) или всем участникам (группа). */

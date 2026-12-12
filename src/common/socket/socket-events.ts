@@ -9,6 +9,9 @@ export const SocketEvent = {
 
 	MESSAGE_SCHEDULED: 'message:scheduled',
 
+	/** Актуальный счётчик просмотров поста канала; событие уходит в комнату канала. */
+	MESSAGE_VIEWS: 'message:views',
+
 	/** Новый комментарий под постом канала; событие уходит в комнату канала. */
 	COMMENT_NEW: 'comment:new',
 
