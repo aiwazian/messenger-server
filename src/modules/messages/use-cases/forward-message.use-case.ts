@@ -69,6 +69,10 @@ export class ForwardMessageUseCase {
 		this.assertSourceForwardable(userId, sourceChatId)
 
 		const originChatId = dto.hideAuthor || dto.hideCaption ? null : this.resolveOriginChatId(source)
+		const originMessageId =
+			originChatId === null
+				? null
+				: this.resolveOriginMessageId(source, source.forwardedFromMessageId)
 		const plainText = dto.hideCaption
 			? null
 			: this.messagesService.decryptText(source.text, source.encryptionKeyVersion)
@@ -85,6 +89,7 @@ export class ForwardMessageUseCase {
 					source,
 					attachments,
 					originChatId,
+					originMessageId,
 					plainText,
 					excludeSocketId,
 					dto.silent === true
@@ -186,6 +191,19 @@ export class ForwardMessageUseCase {
 			: source.chatId
 	}
 
+	/**
+	 * Пересылка пересылки ссылается на самый первый пост: именно его счётчик
+	 * просмотр показывает во всех копиях.
+	 */
+	private resolveOriginMessageId(
+		source: { id: bigint; forwardedFromMessageId: bigint | null },
+		ownForwardedMessageId: bigint | null
+	): bigint {
+		if (ownForwardedMessageId) return ownForwardedMessageId
+
+		return source.id
+	}
+
 	private async assertCanSend(userId: UserId, targetChatId: ChatId): Promise<void> {
 		const chatType = detectChatType(targetChatId)
 
@@ -241,6 +259,7 @@ export class ForwardMessageUseCase {
 		},
 		attachments: Array<{ fileId: string; type: any; sortOrder: number; spoiler: boolean }>,
 		originChatId: bigint | null,
+		originMessageId: bigint | null,
 		plainText: string | null,
 		excludeSocketId: string,
 		silent: boolean
@@ -270,6 +289,7 @@ export class ForwardMessageUseCase {
 				contactId: source.contactId,
 				encryptionKeyVersion: encryptedText?.version ?? this.encryption.currentVersion,
 				forwardedFromChatId: originChatId,
+				forwardedFromMessageId: originMessageId,
 				attachments: {
 					createMany: {
 						data: attachments.map((attachment) => ({
@@ -289,7 +309,10 @@ export class ForwardMessageUseCase {
 			userId,
 			originChatId !== null ? [originChatId] : []
 		)
-		const dto = this.messagesService.mapMessageToDto(created, userId, chatType, sources)
+		const context = await this.messagesService.resolveMessageContext(userId, targetChatId, [
+			created
+		])
+		const dto = this.messagesService.mapMessageToDto(created, userId, chatType, sources, context)
 
 		this.messagesService.notifyRecipients(userId, targetChatId, dto, excludeSocketId, silent)
 

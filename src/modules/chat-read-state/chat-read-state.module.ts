@@ -1,6 +1,8 @@
 import { Global, Module } from '@nestjs/common'
 import { ChatReadStateService } from './chat-read-state.service'
 import { MessageReadsStore } from './message-reads.store'
+import { PostViewsStore } from './post-views.store'
+import { PostViewsFlushService } from './post-views-flush.service'
 import { PrismaService } from '../../providers/prisma/prisma.service'
 
 /**
@@ -9,7 +11,7 @@ import { PrismaService } from '../../providers/prisma/prisma.service'
  */
 @Global()
 @Module({
-	providers: [ChatReadStateService, MessageReadsStore],
-	exports: [ChatReadStateService, MessageReadsStore]
+	providers: [ChatReadStateService, MessageReadsStore, PostViewsStore, PostViewsFlushService],
+	exports: [ChatReadStateService, MessageReadsStore, PostViewsStore]
 })
 export class ChatReadStateModule {}

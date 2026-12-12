@@ -46,6 +46,7 @@ import { MessageEditsStore } from './message-edits.store'
 import { assertValidViewOnceAttachment, assertViewOnceChatAllowed } from './view-once-media.util'
 import { assertValidSpoilerAttachment, resolveAttachmentSpoiler } from './spoiler-media.util'
 import { resolveScheduledTime } from './scheduled-message.util'
+import { PostViewsStore } from '../chat-read-state/post-views.store'
 
 /**
  * Сколько времени есть на правку отправленного сообщения.
@@ -74,6 +75,10 @@ export interface MessagePageContext {
 	readerNames: Map<string, { firstName: string | null; lastName: string | null }>
 	/** Время правки: id сообщения -> когда изменили. Живёт трое суток. */
 	edits: Map<string, number>
+	/** Неперенесённые просмотры постов канала: id сообщения -> дельта из Redis. */
+	views: Map<string, number>
+	/** Живые просмотры оригинала у пересланных постов канала: id пересылки -> итог. */
+	forwardedViews: Map<string, bigint>
 }
 
 @Injectable()
@@ -87,6 +92,7 @@ export class MessagesService {
 		private readonly pushService: PushService,
 		private readonly realtimeGateway: RealtimeGateway,
 		private readonly storageService: StorageService,
+		private readonly postViews: PostViewsStore,
 		private readonly encryption: EncryptionService,
 		private readonly chatSourceResolver: ChatSourceResolver,
 		private readonly chatReadState: ChatReadStateService,
@@ -254,10 +260,7 @@ export class MessagesService {
 		return this.storageService.getDownloadUrl(fileId)
 	}
 
-	async getActiveViewOnceFileIds(
-		userId: UserId,
-		chatId: ChatId
-	): Promise<{ fileIds: string[] }> {
+	async getActiveViewOnceFileIds(userId: UserId, chatId: ChatId): Promise<{ fileIds: string[] }> {
 		const attachments = await this.prisma.messageAttachment.findMany({
 			where: {
 				viewOnce: true,
@@ -351,13 +354,14 @@ export class MessagesService {
 	}
 
 	/**
-	 * Контекст страницы истории: прочтения и время правок.
+	 * Контекст страницы истории: прочтения, просмотры постов и время правок.
 	 *
 	 * Подробности прочтения из Redis запрашиваются только для своих сообщений: список
-	 * просмотров всё равно уходит только автору. В канале нет ни галочек, ни просмотров,
-	 * поэтому запросы не делаются вовсе — а вот время правки нужно везде, и потому оно
-	 * читается до выхода по каналу. Ключи спрашиваются только для отредактированных:
-	 * без флага isEdited в Redis заведомо пусто.
+	 * просмотров всё равно уходит только автору. В канале отметок прочтения нет, но
+	 * нужен курсор самого пользователя и неперенесённые просмотры постов — а вот
+	 * время правки нужно везде, и потому оно читается до выхода по каналу.
+	 * Ключи спрашиваются только для отредактированных: без флага isEdited в Redis
+	 * заведомо пусто.
 	 */
 	async resolveMessageContext(
 		userId: UserId,
@@ -369,15 +373,29 @@ export class MessagesService {
 			peerCursor: 0n,
 			reads: new Map(),
 			readerNames: new Map(),
-			edits: new Map()
+			edits: new Map(),
+			views: new Map(),
+			forwardedViews: new Map()
 		}
 
 		if (messages.length === 0) return context
 
 		const editedIds = messages.filter((message) => message.isEdited).map((message) => message.id)
 		context.edits = await this.messageEdits.get(editedIds)
+		context.forwardedViews = await this.resolveForwardedViews(messages)
 
-		if (detectChatType(chatId) === ChatType.CHANNEL) return context
+		if (detectChatType(chatId) === ChatType.CHANNEL) {
+			const postIds = messages.map((message) => message.id)
+			const [myCursor, views] = await Promise.all([
+				this.chatReadState.getCursor(userId, chatId),
+				this.postViews.getCountDeltas(postIds)
+			])
+
+			context.myCursor = myCursor
+			context.views = views
+
+			return context
+		}
 
 		const [myCursor, peerCursor] = await Promise.all([
 			this.chatReadState.getCursor(userId, chatId),
@@ -421,8 +439,10 @@ export class MessagesService {
 	 * Статус прочтения считается по курсору, а не по отметкам из Redis: подробности
 	 * живут трое суток, а галочка должна остаться на сообщении навсегда. Своё
 	 * сообщение прочитано, если его прочитал кто-то другой; чужое — если его
-	 * прочитал сам пользователь. Флаг isEdited и время правки отдаются только
-	 * тронутым сообщениям: false в каждом — лишний трафик.
+	 * прочитал сам пользователь. В канале isRead означает, что курсор читателя уже
+	 * прошёл пост, то есть пост показан и просмотр засчитан. Флаг isEdited
+	 * и время правки отдаются только тронутым сообщениям: false в каждом — лишний
+	 * трафик.
 	 */
 	mapMessageToDto(
 		message: MessageWithRelations,
@@ -436,7 +456,9 @@ export class MessagesService {
 		let isRead: boolean | undefined
 		let readInfo: MessageReadInfoDto[] | undefined
 
-		if (chatType !== ChatType.CHANNEL) {
+		if (chatType === ChatType.CHANNEL) {
+			isRead = (context?.myCursor ?? 0n) >= message.id
+		} else {
 			const cursor = isMine ? (context?.peerCursor ?? 0n) : (context?.myCursor ?? 0n)
 
 			isRead = cursor >= message.id
@@ -489,6 +511,7 @@ export class MessagesService {
 			editedAt: context?.edits.get(message.id.toString()),
 			systemEventType: message.systemEvent?.eventType,
 			commentsCount: message._count?.comments,
+			views: this.buildViews(message, chatType, context),
 			attachments: message.attachments.map((f) =>
 				plainToInstance(MessageAttachmentDto, {
 					...f.file,
@@ -509,6 +532,71 @@ export class MessagesService {
 			forwardedFromAccess: forwardSource?.access,
 			replyTo
 		})
+	}
+
+	/**
+	 * Просмотры оригинала для пересланных постов канала.
+	 *
+	 * Пересылка хранит id исходного поста: счётчик читается из базы и из Redis
+	 * вместе с дельтой и потому всегда совпадает с тем, что видит канал. Пересылка
+	 * пересылки ссылается на самый первый пост, поэтому все копии показывают одно
+	 * число. Оригинал удалён — счётчик у копии не показывается вовсе.
+	 */
+	private async resolveForwardedViews(
+		messages: MessageWithRelations[]
+	): Promise<Map<string, bigint>> {
+		const forwarded = new Map<string, bigint>()
+
+		const candidates = messages.filter(
+			(message) =>
+				message.forwardedFromMessageId !== null &&
+				message.forwardedFromChatId !== null &&
+				detectChatType(ChatId(message.forwardedFromChatId)) === ChatType.CHANNEL
+		)
+
+		if (candidates.length === 0) return forwarded
+
+		const originalIds = [
+			...new Set(candidates.map((message) => message.forwardedFromMessageId as bigint))
+		]
+
+		const [rows, deltas] = await Promise.all([
+			this.prisma.message.findMany({
+				where: { id: { in: originalIds } },
+				select: { id: true, views: true }
+			}),
+			this.postViews.getCountDeltas(originalIds)
+		])
+
+		const totals = new Map(
+			rows.map((row) => [row.id, row.views + BigInt(deltas.get(row.id.toString()) ?? 0)])
+		)
+
+		for (const message of candidates) {
+			const total = totals.get(message.forwardedFromMessageId as bigint)
+
+			if (total !== undefined) forwarded.set(message.id.toString(), total)
+		}
+
+		return forwarded
+	}
+
+	private buildViews(
+		message: MessageWithRelations,
+		chatType: ChatType,
+		context?: MessagePageContext
+	): string | undefined {
+		const forwardedTotal = context?.forwardedViews.get(message.id.toString())
+
+		if (forwardedTotal !== undefined) {
+			return forwardedTotal > 0n ? forwardedTotal.toString() : undefined
+		}
+
+		if (chatType !== ChatType.CHANNEL) return undefined
+
+		const delta = BigInt(context?.views.get(message.id.toString()) ?? 0)
+
+		return (message.views + delta).toString()
 	}
 
 	/**
@@ -596,12 +684,11 @@ export class MessagesService {
 
 		if (!message) throw new NotFoundException('Message not found')
 
-		const peerId: bigint =
-			isPrivateChat
-				? BigInt(message.chatId) === BigInt(userId)
-					? message.senderId
-					: message.chatId
-				: chatId
+		const peerId: bigint = isPrivateChat
+			? BigInt(message.chatId) === BigInt(userId)
+				? message.senderId
+				: message.chatId
+			: chatId
 
 		if (isPrivateChat && !dto.deleteForRecipient) {
 			const existingDeletes = await this.prisma.deletedMessage.findMany({
@@ -634,7 +721,12 @@ export class MessagesService {
 		}
 
 		const deletePayload = { chatId: peerId, messageId }
-		this.realtimeGateway.sendToUser(userId, SocketEvent.MESSAGE_DELETE, deletePayload, excludeSocketId)
+		this.realtimeGateway.sendToUser(
+			userId,
+			SocketEvent.MESSAGE_DELETE,
+			deletePayload,
+			excludeSocketId
+		)
 
 		if (isPrivateChat && dto.deleteForRecipient) {
 			this.realtimeGateway.sendToUser(UserId(peerId), SocketEvent.MESSAGE_DELETE, {
@@ -966,6 +1058,11 @@ export class MessagesService {
 			userId,
 			deduped.map((pin) => pin.message)
 		)
+		const context = await this.resolveMessageContext(
+			userId,
+			chatId,
+			deduped.map((pin) => pin.message)
+		)
 
 		return deduped.map((pin) =>
 			plainToInstance(MessagePinResponseDto, {
@@ -973,7 +1070,7 @@ export class MessagesService {
 				messageId: pin.messageId,
 				forEveryone: pin.forEveryone,
 				pinnedAt: pin.pinnedAt,
-				message: this.mapMessageToDto(pin.message, userId, chatType, sources)
+				message: this.mapMessageToDto(pin.message, userId, chatType, sources, context)
 			})
 		)
 	}

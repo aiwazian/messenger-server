@@ -270,6 +270,7 @@ model Message {
   text        String?
   sendTime    BigInt
   scheduledAt BigInt?
+  views       BigInt      @default(0)
 
   isEdited    Boolean     @default(false)
   messageType MessageType
@@ -293,6 +294,7 @@ model Message {
   replyToChatId BigInt?
 
   forwardedFromChatId BigInt?
+  forwardedFromMessageId BigInt?
 
   attachments      MessageAttachment[]
   systemEvent      SystemMessageEvent?
