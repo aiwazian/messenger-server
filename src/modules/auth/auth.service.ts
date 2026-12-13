@@ -15,6 +15,7 @@ import { plainToInstance } from 'class-transformer'
 import { LoginAvailableDto } from './dto/check-login.dto'
 import { PrismaService } from '../../providers/prisma/prisma.service'
 import { hashPassword, verifyPassword } from '../../common/utils/password.util'
+import { normalizeLogin } from '../../common/utils/login.util'
 import { UserId } from '../../common/types/user-id.type'
 import { generateUserId } from '../../common/utils/id-generator.util'
 import { CreateSessionDto } from '../sessions/dto/create-session.dto'
@@ -35,7 +36,7 @@ export class AuthService {
 
 	async isLoginAvailable(login: string): Promise<LoginAvailableDto> {
 		const user = await this.prisma.user.findUnique({
-			where: { login: login }
+			where: { login: normalizeLogin(login) }
 		})
 
 		if (user) {

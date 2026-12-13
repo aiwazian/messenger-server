@@ -8,6 +8,7 @@ import {
 	MinLength
 } from 'class-validator'
 import { Trim } from '../../../common/decorators/trim.decorator'
+import { NormalizeLogin } from '../../../common/decorators/normalize-login.decorator'
 import {
 	PASSWORD_MAX_LENGTH,
 	PASSWORD_MIN_LENGTH,
@@ -17,7 +18,7 @@ import {
 
 export class ResetPasswordDto {
 	@IsString()
-	@Trim()
+	@NormalizeLogin()
 	@IsNotEmpty()
 	@MinLength(5)
 	login: string
