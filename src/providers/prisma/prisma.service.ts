@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config'
 import { PrismaClient } from '../../generated/prisma/client'
 import { PrismaPg } from '@prisma/adapter-pg'
 import { EncryptionService } from '../../modules/encryption/encryption.service'
+import { normalizeLogin } from '../../common/utils/login.util'
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
@@ -35,17 +36,18 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 	}
 
 	private async ensureSystemUser() {
+		const login = normalizeLogin(this.config.get('SYSTEM_USER_LOGIN')!)
 		await this.user.upsert({
 			where: { id: this.SYSTEM_USER_ID },
 			update: {
 				id: this.SYSTEM_USER_ID,
-				login: this.config.get('SYSTEM_USER_LOGIN')!,
+				login,
 				password: this.config.get('SYSTEM_USER_PASSWORD')!,
 				firstName: this.config.get('SYSTEM_USER_NAME')!
 			},
 			create: {
 				id: this.SYSTEM_USER_ID,
-				login: this.config.get('SYSTEM_USER_LOGIN')!,
+				login,
 				password: this.config.get('SYSTEM_USER_PASSWORD')!,
 				firstName: this.config.get('SYSTEM_USER_NAME')!
 			}
